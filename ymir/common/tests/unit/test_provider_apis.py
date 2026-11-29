@@ -129,6 +129,7 @@ async def test_gitlab_search_uses_common_request_and_response_mapping(monkeypatc
             "description": "",
             "state": "locked",
             "merged_at": None,
+            "labels": [],
         }
     ]
 

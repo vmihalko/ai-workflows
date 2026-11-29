@@ -1764,6 +1764,11 @@ class ReproducerInputSchema(BaseModel):
     )
     fix_version: str | None = Field(default=None, description="Fix version in Jira (e.g., 'rhel-9.8')")
     target_branch: str | None = Field(default=None, description="Target dist-git branch")
+    read_triage_from_fix_mr: bool = Field(
+        default=False,
+        description="Set by ymir_todo_reproducer when Jira holds no triage result: "
+        "read triage_summary and patch_urls from the issue's fix MR",
+    )
 
 
 class ReproducerOutputSchema(BaseModel):

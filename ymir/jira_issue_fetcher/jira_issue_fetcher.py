@@ -1003,7 +1003,7 @@ class JiraIssueFetcher:
             )
             return None
         if triage_context is None:
-            source = "no usable triage result in Jira"
+            source = "no usable triage result in Jira, the reproducer reads the fix MR"
         else:
             source = "triage context from the latest triage result"
         logger.info(
@@ -1015,6 +1015,7 @@ class JiraIssueFetcher:
             package=package,
             cve_id=extract_cve_ids(fields.get("summary")),
             fix_version=next((fv.get("name") for fv in fix_versions if fv.get("name")), None),
+            read_triage_from_fix_mr=triage_context is None,
             **(triage_context or {}),
         )
 

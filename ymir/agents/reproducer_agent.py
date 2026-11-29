@@ -37,6 +37,7 @@ from ymir.agents.utils import (
 )
 from ymir.common.base_utils import fix_await, redis_client, run_task_loop
 from ymir.common.constants import (
+    GITLAB_GROUPS,
     GITLAB_MR_PAGE_SIZE,
     REPRODUCER_TEST_REPOSITORY_HOST,
     JiraLabels,
@@ -1376,6 +1377,67 @@ def _reviewer_lookup_branch(input_data: InputSchema) -> str | None:
     return None
 
 
+# The parts of a fix MR description (backport/rebase/rebuild agents) that carry
+# the triage result: format_mr_triage_details() and the backport patch list.
+_FIX_MR_TRIAGE_REASONING_RE = re.compile(
+    r"<summary>Triage Details</summary>\n\n\*\*Reasoning:\*\*\n(.+?)"
+    r"\n\n(?:\*\*Justification:\*\*|</details>)",
+    re.DOTALL,
+)
+_FIX_MR_UPSTREAM_PATCHES_RE = re.compile(r"^Upstream patches:\n((?: - \S+\n?)+)", re.MULTILINE)
+# Only project members can set labels, so these mark an MR that Ymir opened.
+_FIX_MR_LABELS = frozenset({"ymir_backport", "ymir_rebase", "ymir_rebuild"})
+
+
+def _links_issue(description: str, jira_issue: str) -> bool:
+    """Whether format_jira_links_for_mr() put jira_issue in this MR description."""
+    return f"Jira: [{jira_issue}](" in description or f"\n- [{jira_issue}](" in description
+
+
+async def _with_fix_mr_triage_context(input_data: InputSchema, available_tools) -> InputSchema:
+    """Fill triage_summary and patch_urls from the issue's own fix MR, if there is one.
+
+    The fix MR is the only lasting record of an automated triage result on
+    issues triaged before triage kept it in Jira for the reproducer.
+    """
+    for group in GITLAB_GROUPS:
+        project = f"redhat/{group}/{input_data.package}"
+        try:
+            mrs = await run_tool(
+                "search_gitlab_project_mrs",
+                available_tools=available_tools,
+                project=project,
+                search=input_data.jira_issue,
+            )
+        except Exception as e:
+            logger.warning("Could not search %s for the fix MR of %s: %s", project, input_data.jira_issue, e)
+            continue
+        for mr in mrs:
+            description = mr.get("description") or ""
+            # A consolidated MR embeds the triage details of every source MR.
+            if (
+                not _FIX_MR_LABELS.intersection(mr.get("labels") or [])
+                or not _links_issue(description, input_data.jira_issue)
+                or description.count("<summary>Triage Details</summary>") != 1
+            ):
+                continue
+            reasoning = _FIX_MR_TRIAGE_REASONING_RE.search(description)
+            patches = _FIX_MR_UPSTREAM_PATCHES_RE.search(description)
+            if not reasoning and not patches:
+                continue
+            logger.info("Using the triage context from %s for %s", mr.get("url"), input_data.jira_issue)
+            return input_data.model_copy(
+                update={
+                    "triage_summary": reasoning.group(1).strip() if reasoning else None,
+                    "patch_urls": re.findall(r"^ - (\S+)$", patches.group(1), re.MULTILINE)
+                    if patches
+                    else None,
+                }
+            )
+    logger.info("No fix MR with triage details for %s", input_data.jira_issue)
+    return input_data
+
+
 async def _reproducer_enabled_for_package(
     package: str,
     jira_issue: str,
@@ -2112,6 +2174,8 @@ async def main() -> None:
                 )
                 if reproducer_config is None or not reproducer_config.enabled:
                     return
+                if input_data.read_triage_from_fix_mr:
+                    input_data = await _with_fix_mr_triage_context(input_data, gateway_tools)
 
             lock_id = await resolve_reproducer_lock_id(
                 input_data.cve_id,

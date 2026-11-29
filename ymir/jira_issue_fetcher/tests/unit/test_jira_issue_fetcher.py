@@ -2195,6 +2195,7 @@ async def test_push_todo_reproducer_enqueues_user_triggered_task(fetcher, mock_r
         package="bind",
         cve_id="CVE-2026-0001",
         fix_version="rhel-9.8",
+        read_triage_from_fix_mr=True,
     )
     expected_task = Task(metadata=expected_input.model_dump(), user_triggered=True)
     mock_redis.should_receive("lpush").with_args(
@@ -2485,7 +2486,7 @@ def test_latest_triage_context_rebase_has_no_patch_urls(fetcher):
 
 
 def test_latest_triage_context_without_triage_result(fetcher):
-    """No triage result in Jira at all is None."""
+    """No triage result in Jira at all is None, so the reproducer reads the fix MR."""
     _triage_comments(
         fetcher,
         {"author": {"emailAddress": "test@example.com"}, "body": "Unrelated."},

@@ -92,6 +92,7 @@ async def search_gitlab_project_mrs(
             "description": mr.get("description", ""),
             "state": mr["state"],
             "merged_at": mr.get("merged_at"),
+            "labels": mr.get("labels", []),
         }
         for mr in data
     ]
