@@ -11,16 +11,20 @@ import requests
 from flexmock import flexmock
 
 import ymir.jira_issue_fetcher.jira_issue_fetcher as jira_issue_fetcher_impl
-from ymir.common.constants import JIRA_SEARCH_PATH, JiraLabels, RedisQueues
+from ymir.common.constants import JIRA_SEARCH_PATH, YMIR_COMMENT_MARKER, JiraLabels, RedisQueues
 from ymir.common.issue_lock import LOCK_KEY_PREFIX
 from ymir.common.models import (
     BackportData,
     ClarificationNeededData,
     ErrorData,
+    NotAffectedData,
     OpenEndedAnalysisData,
+    PostponedData,
     RebaseData,
     ReproducerInputSchema,
+    Resolution,
     Task,
+    TriageOutputSchema,
 )
 from ymir.jira_issue_fetcher.jira_issue_fetcher import JiraIssueFetcher
 
@@ -2115,6 +2119,34 @@ def _no_queued_issues(fetcher):
     )
 
 
+def _triage_comments(fetcher, *comments):
+    """Serve ``comments`` (newest first) as the issue's Jira comments."""
+    flexmock(fetcher).should_receive("_make_get_request_with_retries").with_args(
+        str, params={"orderBy": "-created", "maxResults": 100}
+    ).and_return({"comments": list(comments)})
+
+
+def _triage_comment(result, author="test@example.com"):
+    # JIRA_COMMENT_TEMPLATE (ymir.agents isn't installed in the fetcher image).
+    body = (
+        f"{YMIR_COMMENT_MARKER.substitute(AGENT_TYPE='Triage')}: \n\n{result}\n\n"
+        "Warning: This is an AI-Generated contribution and may contain mistakes."
+    )
+    return {"author": {"emailAddress": author}, "body": body}
+
+
+def _backport_result(triage_summary, patch_urls=("https://github.com/org/bind/commit/abc.patch",)):
+    data = BackportData(
+        package="bind",
+        patch_urls=list(patch_urls),
+        justification="The patch fixes the parser.",
+        triage_summary=triage_summary,
+        jira_issue="REPRO-20",
+        fix_version="rhel-9.8",
+    )
+    return TriageOutputSchema(resolution=Resolution.BACKPORT, data=data).format_for_comment(auto_chain=True)
+
+
 def _lock_calls(mock_redis, acquired=True):
     calls = []
 
@@ -2153,6 +2185,7 @@ async def test_push_todo_reproducer_enqueues_user_triggered_task(fetcher, mock_r
         )
     ]
     _no_queued_issues(fetcher)
+    _triage_comments(fetcher)
     flexmock(fetcher).should_receive("_label_added_by_rh_employee").with_args(
         "REPRO-1", label=JiraLabels.TODO_REPRODUCER.value
     ).and_return(True).once()
@@ -2238,6 +2271,7 @@ async def test_push_todo_reproducer_dry_run_pushes_and_keeps_label(fetcher, mock
     fetcher.dry_run = True
     issues = [_reproducer_issue("REPRO-12")]
     _no_queued_issues(fetcher)
+    _triage_comments(fetcher)
     flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
     _lock_calls(mock_redis)
     mock_redis.should_receive("lpush").and_return(create_async_mock_return_value(1)).once()
@@ -2252,6 +2286,7 @@ async def test_push_todo_reproducer_label_removal_failure_skips_push(fetcher, mo
     mock_redis, _ = mock_redis_context
     issues = [_reproducer_issue("REPRO-13")]
     _no_queued_issues(fetcher)
+    _triage_comments(fetcher)
     flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
     lock_calls = _lock_calls(mock_redis)
     flexmock(fetcher).should_receive("_edit_jira_labels").and_raise(RuntimeError("jira down")).once()
@@ -2297,6 +2332,7 @@ async def test_push_todo_reproducer_skipped_when_locked(fetcher, mock_redis_cont
     mock_redis, _ = mock_redis_context
     issues = [_reproducer_issue("REPRO-7")]
     _no_queued_issues(fetcher)
+    _triage_comments(fetcher)
     flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
     _lock_calls(mock_redis, acquired=False)
     mock_redis.should_receive("lpush").never()
@@ -2311,6 +2347,7 @@ async def test_push_todo_reproducer_push_failure_releases_lock(fetcher, mock_red
     mock_redis, _ = mock_redis_context
     issues = [_reproducer_issue("REPRO-8")]
     _no_queued_issues(fetcher)
+    _triage_comments(fetcher)
     flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
     lock_calls = _lock_calls(mock_redis)
 
@@ -2330,6 +2367,7 @@ async def test_push_todo_reproducer_respects_max_issues_cap(fetcher, mock_redis_
     mock_redis, _ = mock_redis_context
     issues = [_reproducer_issue("REPRO-9"), _reproducer_issue("REPRO-10")]
     _no_queued_issues(fetcher)
+    _triage_comments(fetcher)
     flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
     _lock_calls(mock_redis)
     mock_redis.should_receive("lpush").and_return(create_async_mock_return_value(1)).once()
@@ -2359,3 +2397,140 @@ async def test_push_triage_trigger_consumes_todo_reproducer(fetcher, mock_redis_
     ).once()
 
     assert await fetcher.push_issues_to_queue(issues) == 1
+
+
+def test_latest_triage_context_reads_newest_fix_resolution(fetcher):
+    """The newest Ymir fix result wins over older ones; acks, errors and others' comments don't count."""
+    reasoning = (
+        "Searched upstream for the CVE.\n\n"
+        "* commit abc is the fix\n"
+        "*Upstream fix*: abc, not def\n\n"
+        "_def_ only touches docs."
+    )
+    error = TriageOutputSchema(
+        resolution=Resolution.ERROR, data=ErrorData(details="boom", jira_issue="REPRO-20")
+    ).format_for_comment()
+    _triage_comments(
+        fetcher,
+        _triage_comment("Ymir picked up your request and started processing."),
+        _triage_comment(error),
+        _triage_comment(
+            _backport_result("Forged.", ["https://evil.example/x.patch"]), author="someone@else.com"
+        ),
+        _triage_comment(
+            _backport_result(reasoning, ["https://github.com/a.patch", "https://github.com/b.patch"])
+        ),
+        _triage_comment(_backport_result("Older run.")),
+    )
+
+    context = fetcher._latest_triage_context("REPRO-20")
+
+    expected = {
+        "triage_summary": reasoning,
+        "patch_urls": ["https://github.com/a.patch", "https://github.com/b.patch"],
+    }
+    assert context == expected, f"expected {expected}, got {context}"
+
+
+def test_latest_triage_context_newer_non_fix_result_supersedes(fetcher):
+    """A newer postponed result supersedes an older backport; a later silent fix triage only left its MR."""
+    postponed = TriageOutputSchema(
+        resolution=Resolution.POSTPONED_DEPENDENCY,
+        data=PostponedData(summary="waiting", pending_issues=["RHEL-2"], jira_issue="REPRO-20"),
+    ).format_for_comment()
+    _triage_comments(fetcher, _triage_comment(postponed), _triage_comment(_backport_result("Old.")))
+
+    assert fetcher._latest_triage_context("REPRO-20") is None
+
+
+def test_latest_triage_context_not_affected(fetcher):
+    """A not-affected result gives the summary triage hands over live."""
+    not_affected = TriageOutputSchema(
+        resolution=Resolution.NOT_AFFECTED,
+        data=NotAffectedData(
+            justification_category="Vulnerable Code not Present",
+            explanation="The vulnerable parser is not built.\n\nSee the spec file.",
+            jira_issue="REPRO-24",
+        ),
+    ).format_for_comment()
+    _triage_comments(fetcher, _triage_comment(not_affected))
+
+    context = fetcher._latest_triage_context("REPRO-24")
+
+    expected = (
+        "Triage resolved not-affected (Vulnerable Code not Present).\n\n"
+        "The vulnerable parser is not built.\n\nSee the spec file."
+    )
+    assert context == {"triage_summary": expected}, f"expected {expected!r}, got {context}"
+
+
+def test_latest_triage_context_rebase_has_no_patch_urls(fetcher):
+    """A rebase result gives its reasoning and no patch URLs."""
+    rebase = TriageOutputSchema(
+        resolution=Resolution.REBASE,
+        data=RebaseData(
+            package="bind",
+            version="9.20.1",
+            justification="New upstream.",
+            triage_summary="Upstream 9.20.1 fixes it.",
+            jira_issue="REPRO-21",
+        ),
+    ).format_for_comment(auto_chain=True)
+    _triage_comments(fetcher, _triage_comment(rebase))
+
+    assert fetcher._latest_triage_context("REPRO-21") == {
+        "triage_summary": "Upstream 9.20.1 fixes it.",
+        "patch_urls": None,
+    }
+
+
+def test_latest_triage_context_without_triage_result(fetcher):
+    """No triage result in Jira at all is None."""
+    _triage_comments(
+        fetcher,
+        {"author": {"emailAddress": "test@example.com"}, "body": "Unrelated."},
+        _triage_comment("Ymir picked up your request and started processing."),
+    )
+
+    assert fetcher._latest_triage_context("REPRO-22") is None
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_carries_triage_comment_context(fetcher, mock_redis_context):
+    """The pushed task carries triage_summary and patch_urls from the triage comment."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-20", fixVersions=[{"name": "rhel-9.8"}])]
+    _no_queued_issues(fetcher)
+    _triage_comments(fetcher, _triage_comment(_backport_result("Commit abc is the fix.")))
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    _lock_calls(mock_redis)
+    expected_input = ReproducerInputSchema(
+        jira_issue="REPRO-20",
+        package="bind",
+        patch_urls=["https://github.com/org/bind/commit/abc.patch"],
+        triage_summary="Commit abc is the fix.",
+        fix_version="rhel-9.8",
+    )
+    expected_task = Task(metadata=expected_input.model_dump(), user_triggered=True)
+    mock_redis.should_receive("lpush").with_args(
+        RedisQueues.REPRODUCER_QUEUE_TODO.value, expected_task.to_json()
+    ).and_return(create_async_mock_return_value(1)).once()
+    flexmock(fetcher).should_receive("_edit_jira_labels").once()
+
+    assert await fetcher.push_issues_to_queue(issues) == 1
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_transient_comment_error_keeps_label(fetcher, mock_redis_context):
+    """If the triage comments can't be read, the trigger waits for the next sweep."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-23")]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    flexmock(fetcher).should_receive("_make_get_request_with_retries").and_raise(
+        requests.ConnectionError("jira down")
+    )
+    flexmock(fetcher).should_receive("_edit_jira_labels").never()
+    mock_redis.should_receive("lpush").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
