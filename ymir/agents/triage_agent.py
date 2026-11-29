@@ -174,6 +174,21 @@ async def _postponed_comment_exists(jira_issue: str, resolution: Resolution, ava
     return False
 
 
+async def _keep_result_for_reproducer(state, available_tools) -> bool:
+    """Whether to post an otherwise silent triage result so a later ymir_todo_reproducer can read it.
+
+    The fix MR carries the same result, but no MR exists when the fix fails.
+    Only packages with the reproducer enabled can use it.
+    """
+    if state.triage_result.resolution not in (Resolution.BACKPORT, Resolution.REBASE, Resolution.REBUILD):
+        return False
+    try:
+        config = await tasks.fetch_reproducer_config(state.triage_result.data.package, available_tools)
+    except InvalidReproducerConfigError:
+        return False
+    return config.enabled
+
+
 _RESOLUTION_TO_LABEL: dict[Resolution, JiraLabels] = {
     Resolution.REBASE: JiraLabels.TRIAGED_REBASE,
     Resolution.BACKPORT: JiraLabels.TRIAGED_BACKPORT,
@@ -1836,7 +1851,7 @@ async def run_workflow(
                 user_triggered=user_triggered,
                 requires_manual_branch_creation=state.hold_for_manual_branch_creation,
                 triage_only=state.triage_only,
-            ):
+            ) and not await _keep_result_for_reproducer(state, gateway_tools):
                 logger.info(
                     f"Skipping Jira comment for {state.jira_issue} "
                     f"(resolution={state.triage_result.resolution.value}, not user-triggered)"
